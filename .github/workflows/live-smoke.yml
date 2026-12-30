@@ -1,0 +1,51 @@
+name: Live Smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-smoke
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  live-smoke:
+    name: Live Smoke Verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify GMI_API_KEY secret is configured
+        shell: bash
+        env:
+          GMI_API_KEY: ${{ secrets.GMI_API_KEY }}
+        run: |
+          if [ -z "${GMI_API_KEY//[[:space:]]/}" ]; then
+            echo "::error::Missing required repository secret GMI_API_KEY. Set GMI_API_KEY in repository Actions secrets before running this workflow." >&2
+            exit 1
+          fi
+
+      - name: Run live_smoke example
+        env:
+          GMI_LIVE_TESTS: "1"
+          GMI_API_KEY: ${{ secrets.GMI_API_KEY }}
+        run: cargo run --example live_smoke
+
+      - name: Run live_verification integration test
+        env:
+          GMI_LIVE_TESTS: "1"
+          GMI_API_KEY: ${{ secrets.GMI_API_KEY }}
+        run: cargo test --test live_verification -- --ignored --nocapture
