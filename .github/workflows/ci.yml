@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTDOCFLAGS: "-D warnings"
+
+jobs:
+  check:
+    name: Format, Lint, Test, Doc & Package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (all targets & features)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Run Clippy (no default features / custom transport)
+        run: cargo clippy --no-default-features -- -D warnings
+
+      - name: Run offline test suite
+        run: cargo test --all-targets --all-features
+
+      - name: Run doc tests
+        run: cargo test --doc --all-features
+
+      - name: Build documentation
+        run: cargo doc --no-deps --all-features
+
+      - name: Verify crate packaging
+        run: cargo package --list --allow-dirty
