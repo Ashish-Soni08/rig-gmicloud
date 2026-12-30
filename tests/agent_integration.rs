@@ -129,7 +129,7 @@ async fn rig_agent_executes_multi_turn_tool_calling_on_gmi_chat() {
 }
 
 #[tokio::test]
-async fn rig_agent_runs_end_to_end_on_gmi_router() {
+async fn rig_agent_runs_prompt_only_on_gmi_router_and_rejects_tools() {
     let router_reply = json!({
         "model": "Qwen/Qwen3.8-Flash",
         "message": {
@@ -162,5 +162,23 @@ async fn rig_agent_runs_end_to_end_on_gmi_router() {
     assert_eq!(
         http.requests()[0].uri,
         "https://console.gmicloud.ai/api/v1/ie/recommendation/autoroute"
+    );
+
+    // Adding a tool to a GmiRouter agent fails fast instead of silently dropping tool definitions.
+    let tool = AddTool {
+        invocations: Arc::new(AtomicUsize::new(0)),
+    };
+    let tool_agent = AgentBuilder::new(client.router(RouterMode::Balanced))
+        .tool(tool)
+        .build();
+    let err = tool_agent.prompt("Add 1 and 2").await.unwrap_err();
+    assert!(
+        err.to_string().contains("tools"),
+        "expected unsupported tools error on GmiRouter agent, got: {err}"
+    );
+    assert_eq!(
+        http.requests().len(),
+        1,
+        "rejected tool-calling router agent must not hit transport"
     );
 }

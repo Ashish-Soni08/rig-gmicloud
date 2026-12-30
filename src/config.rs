@@ -2,8 +2,11 @@
 
 use std::env;
 use std::fmt;
+use std::net::IpAddr;
 
 use http::HeaderValue;
+use http::header::HeaderName;
+use rig_core::error::EncodeError;
 use rig_core::http_client::{DynHttpClient, HttpClientExt};
 use rig_core::wire::Secret;
 use serde::{Deserialize, Serialize};
@@ -19,6 +22,8 @@ pub const DEFAULT_ROUTER_BASE_URL: &str = "https://console.gmicloud.ai/api/v1/ie
 
 /// Optional HTTP header for scoping requests to a specific GMI Cloud organization.
 pub const ORGANIZATION_ID_HEADER: &str = "X-Organization-ID";
+
+const ORGANIZATION_ID_HEADER_NAME: HeaderName = HeaderName::from_static("x-organization-id");
 
 /// Canonical API key environment variable (documented on `docs.gmicloud.ai`).
 pub const ENV_API_KEY: &str = "GMI_API_KEY";
@@ -45,12 +50,15 @@ pub enum GmiConfigError {
     /// An API key was supplied, but it was empty or whitespace-only.
     #[error("GMI Cloud API key must not be empty")]
     EmptyApiKey,
+    /// An API key contained characters not valid in an HTTP `Authorization` header.
+    #[error("invalid GMI Cloud API key: {0}")]
+    InvalidApiKey(String),
     /// A configured endpoint URL failed validation.
     #[error("invalid {field} URL `{value}`: {reason}")]
     InvalidUrl {
         /// Which configuration field failed validation.
         field: &'static str,
-        /// The rejected URL value.
+        /// The rejected URL value (with any embedded credentials redacted).
         value: String,
         /// Why the URL was rejected.
         reason: String,
@@ -70,21 +78,57 @@ pub enum GmiConfigError {
 ///
 /// Credentials are stored in [`Secret`], redacted in [`Debug`], and omitted
 /// during serialization so configuration structs can be safely persisted.
+/// Deserialized configs validate all URLs and headers and must be re-armed
+/// with [`GmiConfig::with_api_key`] before encoding requests.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "GmiConfigRaw")]
 pub struct GmiConfig {
     /// Bearer API key for GMI Cloud. Never serialized.
-    #[serde(default, skip_serializing)]
+    #[serde(skip_serializing)]
     api_key: Secret,
     /// Base URL for the GMI Cloud OpenAI-compatible inference API.
-    #[serde(default = "default_base_url")]
     base_url: String,
     /// Base URL for the GMI Router (`/autoroute`) API.
-    #[serde(default = "default_router_base_url")]
     router_base_url: String,
     /// Optional organization identifier sent in `X-Organization-ID`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     organization_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GmiConfigRaw {
+    #[serde(default)]
+    api_key: Option<Secret>,
+    #[serde(default = "default_base_url")]
+    base_url: String,
+    #[serde(default = "default_router_base_url")]
+    router_base_url: String,
+    #[serde(default)]
+    organization_id: Option<String>,
+}
+
+impl TryFrom<GmiConfigRaw> for GmiConfig {
+    type Error = GmiConfigError;
+
+    fn try_from(raw: GmiConfigRaw) -> Result<Self, Self::Error> {
+        let api_key = match raw.api_key {
+            Some(key) => validate_api_key(key)?,
+            None => Secret::default(),
+        };
+        let base_url = validate_url("base_url", raw.base_url)?;
+        let router_base_url = validate_url("router_base_url", raw.router_base_url)?;
+        let organization_id = raw
+            .organization_id
+            .map(validate_organization_id)
+            .transpose()?;
+        Ok(Self {
+            api_key,
+            base_url,
+            router_base_url,
+            organization_id,
+        })
+    }
 }
 
 fn default_base_url() -> String {
@@ -111,7 +155,8 @@ impl GmiConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`GmiConfigError::EmptyApiKey`] if `api_key` is empty or whitespace-only.
+    /// Returns [`GmiConfigError::EmptyApiKey`] or [`GmiConfigError::InvalidApiKey`]
+    /// if `api_key` is empty, whitespace-only, or contains invalid HTTP header bytes.
     pub fn new(api_key: impl Into<Secret>) -> Result<Self, GmiConfigError> {
         let api_key = validate_api_key(api_key.into())?;
         Ok(Self {
@@ -189,13 +234,25 @@ impl GmiConfig {
         Ok(config)
     }
 
+    /// Set or replace the Bearer API key (for example, to re-arm a deserialized [`GmiConfig`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GmiConfigError::EmptyApiKey`] or [`GmiConfigError::InvalidApiKey`]
+    /// if `api_key` is empty, whitespace-only, or contains invalid HTTP header bytes.
+    pub fn with_api_key(mut self, api_key: impl Into<Secret>) -> Result<Self, GmiConfigError> {
+        self.api_key = validate_api_key(api_key.into())?;
+        Ok(self)
+    }
+
     /// Override the GMI Cloud LLM Inference base URL.
     ///
     /// Trailing slashes are normalized away.
     ///
     /// # Errors
     ///
-    /// Returns [`GmiConfigError::InvalidUrl`] if `url` is not a valid `http` or `https` URL with a host.
+    /// Returns [`GmiConfigError::InvalidUrl`] if `url` is not a valid `http` or `https` URL
+    /// with a host, or contains embedded credentials, a query string, or a fragment.
     pub fn with_base_url(mut self, url: impl Into<String>) -> Result<Self, GmiConfigError> {
         self.base_url = validate_url("base_url", url.into())?;
         Ok(self)
@@ -207,7 +264,8 @@ impl GmiConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`GmiConfigError::InvalidUrl`] if `url` is not a valid `http` or `https` URL with a host.
+    /// Returns [`GmiConfigError::InvalidUrl`] if `url` is not a valid `http` or `https` URL
+    /// with a host, or contains embedded credentials, a query string, or a fragment.
     pub fn with_router_base_url(mut self, url: impl Into<String>) -> Result<Self, GmiConfigError> {
         self.router_base_url = validate_url("router_base_url", url.into())?;
         Ok(self)
@@ -259,19 +317,28 @@ impl GmiConfig {
         GmiClient::from_parts(self, rig_reqwest::shared())
     }
 
+    /// Ensure an API key is configured before sending an HTTP request.
+    pub(crate) fn ensure_api_key(&self) -> Result<&str, EncodeError> {
+        let key = self.api_key.expose();
+        if key.trim().is_empty() {
+            return Err(EncodeError::request(
+                "GMI Cloud API key is empty; re-arm deserialized config or wire with `with_api_key(...)` before sending requests",
+            ));
+        }
+        Ok(key)
+    }
+
     /// Attach `Authorization` and optional `X-Organization-ID` headers to an HTTP request builder.
     pub(crate) fn apply_headers(
         &self,
         mut builder: http::request::Builder,
-    ) -> http::request::Builder {
-        builder = builder.header(
-            http::header::AUTHORIZATION,
-            format!("Bearer {}", self.api_key.expose()),
-        );
+    ) -> Result<http::request::Builder, EncodeError> {
+        let key = self.ensure_api_key()?;
+        builder = builder.header(http::header::AUTHORIZATION, format!("Bearer {key}"));
         if let Some(org_id) = &self.organization_id {
-            builder = builder.header(ORGANIZATION_ID_HEADER, org_id.as_str());
+            builder = builder.header(ORGANIZATION_ID_HEADER_NAME, org_id.as_str());
         }
-        builder
+        Ok(builder)
     }
 
     /// Insert `X-Organization-ID` onto an already-built HTTP request if configured.
@@ -281,10 +348,7 @@ impl GmiConfig {
     ) -> Result<(), http::Error> {
         if let Some(org_id) = &self.organization_id {
             let value = HeaderValue::from_str(org_id).map_err(http::Error::from)?;
-            headers.insert(
-                http::header::HeaderName::from_static("x-organization-id"),
-                value,
-            );
+            headers.insert(ORGANIZATION_ID_HEADER_NAME, value);
         }
         Ok(())
     }
@@ -328,7 +392,7 @@ impl GmiConfigBuilder {
     ///
     /// # Errors
     ///
-    /// Returns [`GmiConfigError`] if the API key is missing/empty or any URL or
+    /// Returns [`GmiConfigError`] if the API key is missing/empty/invalid or any URL or
     /// organization ID fails validation.
     pub fn build(self) -> Result<GmiConfig, GmiConfigError> {
         let api_key = self.api_key.ok_or(GmiConfigError::MissingApiKey)?;
@@ -363,37 +427,116 @@ fn validate_api_key(key: Secret) -> Result<Secret, GmiConfigError> {
     if trimmed.is_empty() {
         return Err(GmiConfigError::EmptyApiKey);
     }
+    if trimmed.contains('\r') || trimmed.contains('\n') {
+        return Err(GmiConfigError::InvalidApiKey(
+            "value must not contain CR or LF characters".to_owned(),
+        ));
+    }
+    if HeaderValue::from_str(&format!("Bearer {trimmed}")).is_err() {
+        return Err(GmiConfigError::InvalidApiKey(
+            "value contains characters not valid in an HTTP Authorization header".to_owned(),
+        ));
+    }
     if trimmed.len() != key.expose().len() {
         return Ok(Secret::from(trimmed.to_owned()));
     }
     Ok(key)
 }
 
+fn redact_url_for_error(raw: &str, parsed: Option<&Url>) -> String {
+    if let Some(url) = parsed {
+        if !url.username().is_empty() || url.password().is_some() {
+            let mut safe = url.clone();
+            let _ = safe.set_username("REDACTED");
+            let _ = safe.set_password(None);
+            return safe.to_string();
+        }
+        return raw.to_owned();
+    }
+    // Redact `scheme://user:pass@host` even when `Url::parse` failed.
+    if let Some(scheme_end) = raw.find("://") {
+        let after_scheme = &raw[scheme_end + 3..];
+        let authority_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            return format!(
+                "{}://REDACTED@{}",
+                &raw[..scheme_end],
+                &after_scheme[at_pos + 1..]
+            );
+        }
+    }
+    raw.to_owned()
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 fn validate_url(field: &'static str, raw: String) -> Result<String, GmiConfigError> {
     let trimmed = raw.trim();
     let parsed = Url::parse(trimmed).map_err(|err| GmiConfigError::InvalidUrl {
         field,
-        value: raw.clone(),
+        value: redact_url_for_error(trimmed, None),
         reason: err.to_string(),
     })?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(GmiConfigError::InvalidUrl {
+            field,
+            value: redact_url_for_error(trimmed, Some(&parsed)),
+            reason: "URL must not contain embedded credentials".to_owned(),
+        });
+    }
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(GmiConfigError::InvalidUrl {
             field,
-            value: raw,
+            value: redact_url_for_error(trimmed, Some(&parsed)),
             reason: format!(
                 "unsupported scheme `{}`; expected http or https",
                 parsed.scheme()
             ),
         });
     }
-    if parsed.host_str().is_none() {
+    let Some(host) = parsed.host_str() else {
         return Err(GmiConfigError::InvalidUrl {
             field,
-            value: raw,
+            value: redact_url_for_error(trimmed, Some(&parsed)),
             reason: "URL must include a host".to_owned(),
         });
+    };
+    if parsed.query().is_some() {
+        return Err(GmiConfigError::InvalidUrl {
+            field,
+            value: redact_url_for_error(trimmed, Some(&parsed)),
+            reason: "base URL must not contain a query string".to_owned(),
+        });
     }
-    Ok(trimmed.trim_end_matches('/').to_owned())
+    if parsed.fragment().is_some() {
+        return Err(GmiConfigError::InvalidUrl {
+            field,
+            value: redact_url_for_error(trimmed, Some(&parsed)),
+            reason: "base URL must not contain a fragment".to_owned(),
+        });
+    }
+
+    let normalized = trimmed.trim_end_matches('/').to_owned();
+    if parsed.scheme() == "http" && !is_loopback_host(host) {
+        tracing::warn!(
+            field,
+            host,
+            "configuring plaintext http:// base URL for non-loopback host; Bearer API key will be transmitted unencrypted"
+        );
+    }
+    Ok(normalized)
 }
 
 fn validate_organization_id(raw: String) -> Result<String, GmiConfigError> {
@@ -417,6 +560,17 @@ fn validate_organization_id(raw: String) -> Result<String, GmiConfigError> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::ffi::OsString;
+
+    fn map_lookup<'a>(
+        vars: &'a HashMap<&'static str, &'static str>,
+    ) -> impl FnMut(&str) -> Result<String, env::VarError> + 'a {
+        move |k| {
+            vars.get(k)
+                .map(|v| (*v).to_owned())
+                .ok_or(env::VarError::NotPresent)
+        }
+    }
 
     #[test]
     fn env_fallback_order_prefers_canonical_key() {
@@ -425,30 +579,15 @@ mod tests {
             (ENV_API_KEY_ALT, "alt-key"),
             (ENV_API_KEY_SDK, "sdk-key"),
         ]);
-        let cfg = GmiConfig::from_env_lookup(|k| {
-            vars.get(k)
-                .map(|v| (*v).to_owned())
-                .ok_or(env::VarError::NotPresent)
-        })
-        .expect("canonical key resolves");
+        let cfg = GmiConfig::from_env_lookup(map_lookup(&vars)).expect("canonical key resolves");
         assert_eq!(cfg.api_key().expose(), "canonical-key");
 
         vars.remove(ENV_API_KEY);
-        let cfg = GmiConfig::from_env_lookup(|k| {
-            vars.get(k)
-                .map(|v| (*v).to_owned())
-                .ok_or(env::VarError::NotPresent)
-        })
-        .expect("alt key resolves");
+        let cfg = GmiConfig::from_env_lookup(map_lookup(&vars)).expect("alt key resolves");
         assert_eq!(cfg.api_key().expose(), "alt-key");
 
         vars.remove(ENV_API_KEY_ALT);
-        let cfg = GmiConfig::from_env_lookup(|k| {
-            vars.get(k)
-                .map(|v| (*v).to_owned())
-                .ok_or(env::VarError::NotPresent)
-        })
-        .expect("sdk key resolves");
+        let cfg = GmiConfig::from_env_lookup(map_lookup(&vars)).expect("sdk key resolves");
         assert_eq!(cfg.api_key().expose(), "sdk-key");
     }
 
@@ -463,12 +602,8 @@ mod tests {
             ),
             (ENV_ORGANIZATION_ID, "org-123"),
         ]);
-        let cfg = GmiConfig::from_env_lookup(|k| {
-            vars.get(k)
-                .map(|v| (*v).to_owned())
-                .ok_or(env::VarError::NotPresent)
-        })
-        .expect("config resolves with overrides");
+        let cfg =
+            GmiConfig::from_env_lookup(map_lookup(&vars)).expect("config resolves with overrides");
         assert_eq!(cfg.base_url(), "https://custom.gmi.example/v1");
         assert_eq!(
             cfg.router_base_url(),
@@ -478,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn env_reports_missing_and_empty_keys() {
+    fn env_reports_missing_empty_and_non_unicode_vars() {
         let err = GmiConfig::from_env_lookup(|_| Err(env::VarError::NotPresent))
             .expect_err("missing key errors");
         assert!(matches!(err, GmiConfigError::MissingApiKey));
@@ -492,5 +627,123 @@ mod tests {
         })
         .expect_err("blank key errors");
         assert!(matches!(err, GmiConfigError::EmptyApiKey));
+
+        let err = GmiConfig::from_env_lookup(|k| {
+            if k == ENV_API_KEY {
+                Err(env::VarError::NotUnicode(OsString::from("bad")))
+            } else {
+                Err(env::VarError::NotPresent)
+            }
+        })
+        .expect_err("non-unicode API key errors");
+        assert!(matches!(
+            err,
+            GmiConfigError::InvalidEnvUnicode { var: ENV_API_KEY }
+        ));
+
+        let err = GmiConfig::from_env_lookup(|k| match k {
+            ENV_API_KEY => Ok("k-1".to_owned()),
+            ENV_BASE_URL => Err(env::VarError::NotUnicode(OsString::from("bad"))),
+            _ => Err(env::VarError::NotPresent),
+        })
+        .expect_err("non-unicode base URL errors");
+        assert!(matches!(
+            err,
+            GmiConfigError::InvalidEnvUnicode { var: ENV_BASE_URL }
+        ));
+    }
+
+    #[test]
+    fn serde_deserialization_enforces_boundary_validation() {
+        let bad_base = serde_json::from_str::<GmiConfig>(r#"{"base_url":"file:///etc/passwd"}"#);
+        assert!(bad_base.is_err(), "file:// base_url must be rejected");
+
+        let bad_router =
+            serde_json::from_str::<GmiConfig>(r#"{"router_base_url":"ftp://example.com"}"#);
+        assert!(
+            bad_router.is_err(),
+            "ftp:// router_base_url must be rejected"
+        );
+
+        let bad_org =
+            serde_json::from_str::<GmiConfig>(r#"{"organization_id":"org\r\nX-Injected: 1"}"#);
+        assert!(bad_org.is_err(), "CRLF organization_id must be rejected");
+
+        let bad_key = serde_json::from_str::<GmiConfig>(r#"{"api_key":"bad\r\nkey"}"#);
+        assert!(bad_key.is_err(), "CRLF api_key must be rejected");
+
+        let blank_key = serde_json::from_str::<GmiConfig>(r#"{"api_key":"   "}"#);
+        assert!(blank_key.is_err(), "blank api_key must be rejected");
+
+        // Omitting api_key succeeds for persisted config, then with_api_key re-arms it.
+        let cfg: GmiConfig = serde_json::from_str(
+            r#"{"base_url":"https://api.gmi-serving.com/v1/","organization_id":"org-7"}"#,
+        )
+        .expect("valid persisted config deserializes");
+        assert_eq!(cfg.base_url(), "https://api.gmi-serving.com/v1");
+        assert!(cfg.ensure_api_key().is_err());
+
+        let armed = cfg.with_api_key("fresh-key").expect("re-arms config");
+        assert_eq!(armed.api_key().expose(), "fresh-key");
+        assert_eq!(armed.ensure_api_key().expect("key present"), "fresh-key");
+    }
+
+    #[test]
+    fn url_validation_rejects_query_fragment_and_redacts_userinfo() {
+        let query_err = GmiConfig::new("k-1")
+            .unwrap()
+            .with_base_url("https://api.gmi-serving.com/v1?tenant=1")
+            .unwrap_err();
+        assert!(matches!(
+            query_err,
+            GmiConfigError::InvalidUrl {
+                field: "base_url",
+                ..
+            }
+        ));
+
+        let frag_err = GmiConfig::new("k-1")
+            .unwrap()
+            .with_router_base_url("https://console.gmicloud.ai/api/v1#section")
+            .unwrap_err();
+        assert!(matches!(
+            frag_err,
+            GmiConfigError::InvalidUrl {
+                field: "router_base_url",
+                ..
+            }
+        ));
+
+        let secret_pass = "super-secret-url-password";
+        let cred_err = GmiConfig::new("k-1")
+            .unwrap()
+            .with_base_url(format!(
+                "https://alice:{secret_pass}@api.gmi-serving.com/v1"
+            ))
+            .unwrap_err();
+        assert!(matches!(
+            cred_err,
+            GmiConfigError::InvalidUrl {
+                field: "base_url",
+                ..
+            }
+        ));
+        assert!(
+            !cred_err.to_string().contains(secret_pass),
+            "InvalidUrl error leaked password: {cred_err}"
+        );
+    }
+
+    #[test]
+    fn api_key_validation_rejects_crlf_and_non_ascii_without_leaking_key() {
+        let crlf_secret = "secret-line1\r\nX-Evil: 1";
+        let err = GmiConfig::new(crlf_secret).unwrap_err();
+        assert!(matches!(err, GmiConfigError::InvalidApiKey(_)));
+        assert!(!err.to_string().contains("secret-line1"));
+
+        let unicode_secret = "secret-key-π";
+        let err = GmiConfig::new(unicode_secret).unwrap_err();
+        assert!(matches!(err, GmiConfigError::InvalidApiKey(_)));
+        assert!(!err.to_string().contains(unicode_secret));
     }
 }

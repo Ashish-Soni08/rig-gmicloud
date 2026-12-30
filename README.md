@@ -11,6 +11,7 @@ Add `rig-gmicloud` and `rig-core` to your `Cargo.toml` (requires Rust `>= 1.97.1
 
 ```toml
 [dependencies]
+futures = "0.3"
 rig-core = "0.47.2"
 rig-gmicloud = "0.1.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -119,7 +120,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 use rig_agent::AgentBuilder;
 use rig_gmicloud::{GmiClient, models};
 
-// Works with both `gmi.chat(...)` and `gmi.router(RouterMode::Balanced)`
+// Tool-calling agents use `gmi.chat(...)`.
+// Prompt-only agents (without tools, temperature, max_tokens, or output_schema)
+// work with both `gmi.chat(...)` and `gmi.router(RouterMode::Balanced)`.
 let gmi = GmiClient::from_env()?;
 let agent = AgentBuilder::new(gmi.chat(models::DEEPSEEK_V4_FLASH))
     .preamble("You are a concise Rust assistant.")
@@ -163,9 +166,11 @@ All automated offline unit, wire, `rig-agent`, and documentation tests pass dete
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
-cargo clippy --no-default-features -- -D warnings
+cargo clippy --all-targets --no-default-features -- -D warnings
 cargo test --all-targets --all-features
+cargo test --no-default-features
 cargo test --doc --all-features
+cargo test --doc --no-default-features
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 ```
 

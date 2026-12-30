@@ -20,10 +20,11 @@
 //! # Quickstart
 //!
 //! ```no_run
+//! # #[cfg(feature = "reqwest")]
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! use rig_core::completion::CompletionRequest;
 //! use rig_gmicloud::{GmiClient, GmiExt, GmiOptions, RouterMode, models};
 //!
-//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let gmi = GmiClient::from_env()?;
 //!
 //! // 1. Direct GMI Cloud LLM Inference
@@ -31,6 +32,7 @@
 //! let reply = model
 //!     .call(
 //!         CompletionRequest::new("Explain Rust's Pin in two sentences.")
+//!             .top_p(0.9)
 //!             .provider_option(GmiOptions::new().top_k(40)),
 //!     )
 //!     .await?;
@@ -46,6 +48,7 @@
 //! }
 //! # Ok(())
 //! # }
+//! # fn main() {}
 //! ```
 
 /// Provider descriptor name used in Rig `Origin`, telemetry, and [`GmiExt`].
@@ -65,13 +68,14 @@ pub use config::{
     ORGANIZATION_ID_HEADER,
 };
 pub use extension::{
-    ContextLengthExceededBehavior, GmiExt, GmiExtras, GmiOptions, GmiReasoning, GmiSharedOptions,
-    ReasoningEffort, RouterMode, RoutingMetadata,
+    ContextLengthExceededBehavior, GmiExt, GmiExtras, GmiOptions, GmiReasoning, ReasoningEffort,
+    RouterMode, RoutingMetadata,
 };
 pub use models::{GmiModels, GmiModelsDecoder, GmiVerify};
 pub use router::{
-    AutorouteMessage, AutorouteRequest, AutorouteResponse, GmiRouter, RECOMMENDATION_ID_HEADER,
-    ROUTER_API, RouterDecoder, RouterDocument, RouterEvent,
+    AutorouteMessage, AutorouteRequest, AutorouteResponse, AutorouteRole, GmiRouter,
+    RECOMMENDATION_ID_HEADER, ROUTER_API, RouterChunk, RouterDecoder, RouterDocument, RouterEvent,
+    RouterUnary,
 };
 
 // Compile-time thread-safety contract matching `rig-core`.
@@ -87,6 +91,8 @@ const _: fn() = || {
     assert_send_sync_static::<GmiOptions>();
     assert_send_sync_static::<GmiExtras>();
     assert_send_sync_static::<RoutingMetadata>();
+    assert_send_sync_static::<AutorouteRole>();
+    assert_send_sync_static::<AutorouteMessage>();
     assert_send_sync_static::<AutorouteRequest>();
     assert_send_sync_static::<AutorouteResponse>();
 };

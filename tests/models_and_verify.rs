@@ -1,8 +1,24 @@
 use http::{HeaderValue, StatusCode};
 use rig_core::error::ProviderError;
-use rig_gmicloud::GmiConfig;
+use rig_gmicloud::{GmiConfig, models};
 use rig_http::test_utils::RecordingHttpClient;
 use serde_json::json;
+
+#[test]
+fn curated_model_constants_match_official_gmi_catalog_ids() {
+    assert_eq!(
+        models::DEEPSEEK_V4_1_FLASH,
+        "deepseek-ai/deepseek-v4.1-flash-1214"
+    );
+    assert_eq!(models::DEEPSEEK_V4_FLASH, "deepseek-ai/DeepSeek-V4-Flash");
+    assert_eq!(models::KIMI_K3_1_PRO, "moonshotai/kimi-k3.1-pro");
+    assert_eq!(models::KIMI_K3, "moonshotai/kimi-k3");
+    assert_eq!(models::GROK_4_7, "xai/grok4.7");
+    assert_eq!(models::GROK_4_6, "xai/grok4.6");
+    assert_eq!(models::CLAUDE_SONNET_4_6, "anthropic/claude-sonnet-4.6");
+    assert_eq!(models::CLAUDE_OPUS_4_7, "anthropic/claude-opus-4.7");
+    assert_eq!(models::CLAUDE_HAIKU_4_5, "anthropic/claude-haiku-4.5");
+}
 
 #[tokio::test]
 async fn list_models_parses_standard_and_doc_quirk_entries() {
@@ -10,7 +26,7 @@ async fn list_models_parses_standard_and_doc_quirk_entries() {
         "object": "list",
         "data": [
             {
-                "id": "deepseek-ai/DeepSeek-V4-Flash",
+                "id": "  deepseek-ai/DeepSeek-V4-Flash  ",
                 "object": "model",
                 "created": 1_767_000_000u64,
                 "owned_by": "public",
@@ -21,6 +37,10 @@ async fn list_models_parses_standard_and_doc_quirk_entries() {
                 "object": "deepseek-ai/DeepSeek-R1",
                 "created": 1_687_530_000u64,
                 "owned_by": "public"
+            },
+            {
+                "id": "   ",
+                "object": "model"
             }
         ]
     });
@@ -33,7 +53,7 @@ async fn list_models_parses_standard_and_doc_quirk_entries() {
         .connect(http.clone());
 
     let list = client.list_models().await.unwrap();
-    assert_eq!(list.len(), 2);
+    assert_eq!(list.len(), 2, "blank model IDs must be filtered out");
     assert_eq!(list.data[0].id, "deepseek-ai/DeepSeek-V4-Flash");
     assert_eq!(list.data[0].owned_by.as_deref(), Some("public"));
     assert_eq!(list.data[0].context_length, Some(131_072));
@@ -50,6 +70,35 @@ async fn list_models_parses_standard_and_doc_quirk_entries() {
         captured[0].headers.get("x-organization-id"),
         Some(&HeaderValue::from_static("org-models"))
     );
+}
+
+#[tokio::test]
+async fn list_models_rejects_http_200_errors_and_missing_data_and_accepts_null_data() {
+    // 1. HTTP 200 error envelope must fail rather than return empty ModelList.
+    let err_http =
+        RecordingHttpClient::new(br#"{"error":{"message":"upstream catalog degraded"}}"#.to_vec());
+    let err_client = GmiConfig::new("k").unwrap().connect(err_http);
+    let err = err_client.list_models().await.unwrap_err();
+    assert!(
+        err.to_string().contains("upstream catalog degraded"),
+        "expected upstream error message, got: {err}"
+    );
+
+    // 2. Empty object `{}` without `data` must fail.
+    let empty_http = RecordingHttpClient::new(b"{}".to_vec());
+    let empty_client = GmiConfig::new("k").unwrap().connect(empty_http);
+    assert!(empty_client.list_models().await.is_err());
+
+    // 3. Malformed JSON must fail.
+    let bad_http = RecordingHttpClient::new(b"not-json".to_vec());
+    let bad_client = GmiConfig::new("k").unwrap().connect(bad_http);
+    assert!(bad_client.list_models().await.is_err());
+
+    // 4. `"data": null` deserializes cleanly to an empty ModelList.
+    let null_http = RecordingHttpClient::new(br#"{"object":"list","data":null}"#.to_vec());
+    let null_client = GmiConfig::new("k").unwrap().connect(null_http);
+    let list = null_client.list_models().await.unwrap();
+    assert!(list.is_empty());
 }
 
 #[tokio::test]

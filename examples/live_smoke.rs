@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const MAX_TOKENS_CAP: u64 = 64;
+const AGENT_MAX_TOKENS_CAP: u64 = 128;
 
 #[derive(Debug, thiserror::Error)]
 #[error("add tool error")]
@@ -149,7 +150,7 @@ async fn main() -> anyhow::Result<()> {
     let agent = AgentBuilder::new(client.chat(models::DEEPSEEK_V4_FLASH))
         .preamble("Use the `add` tool to sum numbers, then reply concisely with the result.")
         .default_max_turns(4)
-        .max_tokens(MAX_TOKENS_CAP)
+        .max_tokens(AGENT_MAX_TOKENS_CAP)
         .tool(AddTool)
         .build();
     let agent_reply = agent.prompt("What is 14 + 28?").await?;

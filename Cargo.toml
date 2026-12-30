@@ -22,7 +22,6 @@ rustls = ["rig-reqwest?/rustls", "rig-core/rustls"]
 native-tls = ["rig-reqwest?/native-tls", "rig-core/native-tls"]
 
 [dependencies]
-futures = "0.3"
 http = "1"
 rig-core = { version = "0.47.2", default-features = false }
 rig-reqwest = { version = "0.47.2", optional = true, default-features = false }
@@ -34,9 +33,27 @@ url = "2"
 
 [dev-dependencies]
 anyhow = "1"
-bytes = "1"
-rig-agent = { version = "0.47.2", default-features = false, features = ["derive"] }
-rig-core = { version = "0.47.2", features = ["test-utils"] }
+futures = "0.3"
+rig-agent = { version = "0.47.2", default-features = false }
 rig-http = { version = "0.47.2", features = ["test-utils"] }
-schemars = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[[example]]
+name = "chat"
+required-features = ["reqwest"]
+
+[[example]]
+name = "router"
+required-features = ["reqwest"]
+
+[[example]]
+name = "agent_tools"
+required-features = ["reqwest"]
+
+[[example]]
+name = "live_smoke"
+required-features = ["reqwest"]
+
+[[test]]
+name = "live_verification"
+required-features = ["reqwest"]

@@ -13,7 +13,6 @@ use crate::chat::GmiChat;
 use crate::config::GmiConfig;
 #[cfg(feature = "reqwest")]
 use crate::config::GmiConfigError;
-use crate::extension::GmiExt;
 use crate::models::{GmiModels, GmiVerify};
 use crate::router::{AutorouteRequest, AutorouteResponse, GmiRouter, RouterMode};
 
@@ -31,7 +30,8 @@ impl GmiClient {
     ///
     /// # Errors
     ///
-    /// Returns [`GmiConfigError::EmptyApiKey`] if `api_key` is empty or whitespace-only.
+    /// Returns [`GmiConfigError`] if `api_key` is empty, whitespace-only, or contains
+    /// invalid HTTP header characters.
     #[cfg(feature = "reqwest")]
     #[cfg_attr(docsrs, doc(cfg(feature = "reqwest")))]
     pub fn new(api_key: impl Into<Secret>) -> Result<Self, GmiConfigError> {
@@ -81,8 +81,8 @@ impl GmiClient {
 
     /// Build a Rig completion [`Model`] targeting GMI Router (`POST {router_base_url}/autoroute`).
     ///
-    /// Works directly with `.call()`, `.stream()`, and `rig_agent::AgentBuilder::new(model)`.
-    /// Inspect model-selection metadata via `response.extras::<GmiExt>()` and header
+    /// Works directly with `.call()`, `.stream()`, and prompt-only `rig_agent::AgentBuilder`
+    /// instances. Inspect model-selection metadata via `response.extras::<GmiExt>()` and header
     /// `X-Recommendation-ID` via `response.provider_request_id`.
     pub fn router(&self, mode: RouterMode) -> Model<GmiRouter> {
         Model::new(GmiRouter::new(self.config.clone(), mode), self.http.clone())
@@ -130,41 +130,13 @@ impl GmiClient {
         let mode = request.mode;
         let completion_req = request.into_completion_request()?;
         let response = self.router(mode).call(completion_req).await?;
-
-        let routing_metadata = match response.extras::<GmiExt>() {
-            Some(Ok(extras)) => extras.routing_metadata,
-            Some(Err(err)) => return Err(ProviderError::Response(err.to_string())),
-            None => None,
-        };
-
-        let recommendation_id = response.provider_request_id.clone().or_else(|| {
-            routing_metadata
-                .as_ref()
-                .and_then(|meta| meta.recommendation_id.clone())
-        });
-
-        let model = response
-            .model()
-            .filter(|m| !m.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                routing_metadata
-                    .as_ref()
-                    .map(|meta| meta.selected_model.clone())
-            })
-            .unwrap_or_default();
-
-        Ok(AutorouteResponse {
-            model,
-            content: response.text(),
-            routing_metadata,
-            recommendation_id,
-            usage: response.usage,
-            raw: response.raw,
-        })
+        AutorouteResponse::try_from(response)
     }
 
     /// Open a streamed SSE request against GMI Router (`/autoroute`).
+    ///
+    /// Call `AutorouteResponse::try_from(stream.finish().await?)` to unpack the folded
+    /// response with the same logic as [`Self::autoroute`].
     ///
     /// # Errors
     ///

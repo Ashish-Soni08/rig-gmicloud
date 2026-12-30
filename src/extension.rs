@@ -4,15 +4,21 @@
 //! with `.provider_option(GmiOptions::new()...)`, and extract GMI Router routing metadata
 //! from any [`rig_core::completion::CompletionResponse`] with `response.extras::<GmiExt>()`.
 
-use rig_core::completion::{
-    CompletionRequest, ExtensionOptions, ProviderExtension, ReplayTarget, ReplyExtras,
-};
+use rig_core::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
 use rig_core::message::Api;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::PROVIDER_NAME;
-use crate::router::ROUTER_API;
+
+/// Deserialize a JSON value that may be `null` into `T::default()`.
+pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 /// Rig [`ProviderExtension`] marker for GMI Cloud (`"gmicloud"`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -71,12 +77,20 @@ pub enum ContextLengthExceededBehavior {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
+    /// Disable reasoning on models that accept `"none"`.
+    None,
+    /// Minimal reasoning token budget.
+    Minimal,
     /// Lower reasoning token budget.
     Low,
     /// Moderate reasoning token budget.
     Medium,
     /// Higher reasoning token budget.
     High,
+    /// Extra-high reasoning token budget.
+    XHigh,
+    /// Maximum reasoning token budget.
+    Max,
 }
 
 /// Structured GMI Cloud `reasoning` request object (`{ enabled, effort? }`).
@@ -114,41 +128,63 @@ impl GmiReasoning {
     }
 }
 
-/// Typed request options for GMI Cloud Inference and GMI Router.
-///
-/// Serializes under Rig's shared section (`"*"`) so both [`crate::GmiChat`]
-/// and [`crate::GmiRouter`] read their applicable fields cleanly, while
-/// route-incompatible fields are surfaced through Rig's `OnUnsupported` policy.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct GmiOptions {
-    /// Fields serialized into the `"*"` shared provider-options section.
-    #[serde(rename = "*")]
-    pub shared: GmiSharedOptions,
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct GmiChatOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ignore_eos: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context_length_exceeded_behavior: Option<ContextLengthExceededBehavior>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning: Option<GmiReasoning>,
 }
 
-/// Body fields supported by GMI Cloud provider options.
+impl GmiChatOptions {
+    fn is_empty(&self) -> bool {
+        self.top_k.is_none()
+            && self.ignore_eos.is_none()
+            && self.context_length_exceeded_behavior.is_none()
+            && self.reasoning_effort.is_none()
+            && self.reasoning.is_none()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct GmiRouterOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<RouterMode>,
+}
+
+impl GmiRouterOptions {
+    fn is_empty(&self) -> bool {
+        self.mode.is_none()
+    }
+}
+
+/// Typed request options for GMI Cloud Inference and GMI Router.
+///
+/// Chat-only fields serialize under Rig's `"openai.chat"` route section and
+/// router-only fields serialize under `"gmicloud.router"`, so each wire reads
+/// only its own route's options — including after [`rig_core::completion::CompletionRequest`]
+/// serialization round-trips.
 #[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct GmiSharedOptions {
-    /// Sample from the `k` most likely tokens (`1..=128` on GMI Inference).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub top_k: Option<u32>,
-    /// Ignore end-of-sequence tokens during generation (GMI Inference).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ignore_eos: Option<bool>,
-    /// Behavior when prompt + completion exceeds context length (GMI Inference).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub context_length_exceeded_behavior: Option<ContextLengthExceededBehavior>,
-    /// Reasoning effort string (GMI Inference).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<ReasoningEffort>,
-    /// Structured reasoning settings (`{ enabled, effort? }`) (GMI Inference).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reasoning: Option<GmiReasoning>,
-    /// Per-request routing mode override for GMI Router (`/autoroute`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mode: Option<RouterMode>,
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GmiOptions {
+    #[serde(
+        rename = "openai.chat",
+        default,
+        skip_serializing_if = "GmiChatOptions::is_empty"
+    )]
+    chat: GmiChatOptions,
+    #[serde(
+        rename = "gmicloud.router",
+        default,
+        skip_serializing_if = "GmiRouterOptions::is_empty"
+    )]
+    router: GmiRouterOptions,
 }
 
 impl GmiOptions {
@@ -157,83 +193,48 @@ impl GmiOptions {
         Self::default()
     }
 
-    /// Set `top_k` sampling on GMI Inference requests.
+    /// Set `top_k` sampling on GMI Inference requests (`openai.chat` route).
     pub fn top_k(mut self, top_k: u32) -> Self {
-        self.shared.top_k = Some(top_k);
+        self.chat.top_k = Some(top_k);
         self
     }
 
-    /// Set `ignore_eos` on GMI Inference requests.
+    /// Set `ignore_eos` on GMI Inference requests (`openai.chat` route).
     pub fn ignore_eos(mut self, ignore_eos: bool) -> Self {
-        self.shared.ignore_eos = Some(ignore_eos);
+        self.chat.ignore_eos = Some(ignore_eos);
         self
     }
 
-    /// Set `context_length_exceeded_behavior` (`"truncate"` or `"error"`) on GMI Inference requests.
+    /// Set `context_length_exceeded_behavior` (`"truncate"` or `"error"`) on GMI Inference requests (`openai.chat` route).
     pub fn context_length_exceeded_behavior(
         mut self,
         behavior: ContextLengthExceededBehavior,
     ) -> Self {
-        self.shared.context_length_exceeded_behavior = Some(behavior);
+        self.chat.context_length_exceeded_behavior = Some(behavior);
         self
     }
 
-    /// Set `reasoning_effort` on GMI Inference requests.
+    /// Set `reasoning_effort` on GMI Inference requests (`openai.chat` route).
     pub fn reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
-        self.shared.reasoning_effort = Some(effort);
+        self.chat.reasoning_effort = Some(effort);
         self
     }
 
-    /// Set structured `reasoning: { enabled, effort? }` on GMI Inference requests.
+    /// Set structured `reasoning: { enabled, effort? }` on GMI Inference requests (`openai.chat` route).
     pub fn reasoning(mut self, reasoning: GmiReasoning) -> Self {
-        self.shared.reasoning = Some(reasoning);
+        self.chat.reasoning = Some(reasoning);
         self
     }
 
-    /// Override the GMI Router mode (`cost`, `balanced`, `quality`) for a single request.
-    ///
-    /// Supported on [`crate::GmiRouter`]; reported as unsupported on [`crate::GmiChat`].
+    /// Override the GMI Router mode (`cost`, `balanced`, `quality`) for a single request (`gmicloud.router` route).
     pub fn router_mode(mut self, mode: RouterMode) -> Self {
-        self.shared.mode = Some(mode);
+        self.router.mode = Some(mode);
         self
     }
 }
 
 impl ExtensionOptions for GmiOptions {
     type Ext = GmiExt;
-
-    fn unsupported(
-        &self,
-        target: &dyn ReplayTarget,
-        _request: &CompletionRequest,
-    ) -> Vec<(&'static str, String)> {
-        let mut refused = Vec::new();
-        if target.api().as_str() == ROUTER_API {
-            let reason = "GMI Router /autoroute only accepts messages, mode, and stream";
-            if self.shared.top_k.is_some() {
-                refused.push(("top_k", reason.to_owned()));
-            }
-            if self.shared.ignore_eos.is_some() {
-                refused.push(("ignore_eos", reason.to_owned()));
-            }
-            if self.shared.context_length_exceeded_behavior.is_some() {
-                refused.push(("context_length_exceeded_behavior", reason.to_owned()));
-            }
-            if self.shared.reasoning_effort.is_some() {
-                refused.push(("reasoning_effort", reason.to_owned()));
-            }
-            if self.shared.reasoning.is_some() {
-                refused.push(("reasoning", reason.to_owned()));
-            }
-        } else if self.shared.mode.is_some() {
-            refused.push((
-                "mode",
-                "GMI Router `mode` is only supported on GmiRouter (/autoroute), not GmiChat"
-                    .to_owned(),
-            ));
-        }
-        refused
-    }
 }
 
 /// Model-selection metadata returned by GMI Router (`/autoroute`).
@@ -248,7 +249,11 @@ pub struct RoutingMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_mode: Option<RouterMode>,
     /// Ordered fallback models configured for pre-first-token failover.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub fallback_models: Vec<String>,
     /// Unique recommendation identifier for the routed decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]

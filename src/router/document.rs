@@ -11,7 +11,7 @@ use rig_core::wire::document::{Reassemble, Serves};
 use serde_json::{Map, Value, json};
 
 use crate::extension::RoutingMetadata;
-use crate::router::decoder::RouterEvent;
+use crate::router::decoder::{RouterChunk, RouterEvent, RouterMessagePayload, RouterUsage};
 
 #[derive(Default)]
 struct ReassembledCall {
@@ -27,26 +27,23 @@ pub struct RouterDocument {
     unary: Option<Value>,
     saw_stream_data: bool,
     id: Option<String>,
-    model: Option<String>,
+    chunk_model: Option<String>,
     content: String,
     reasoning: String,
     calls: BTreeMap<usize, ReassembledCall>,
     finish_reason: Option<String>,
-    usage: Option<Value>,
+    usage: Option<RouterUsage>,
     routing_metadata: Option<RoutingMetadata>,
 }
 
 impl Reassemble<RouterEvent> for RouterDocument {
     fn absorb(&mut self, event: &RouterEvent) {
         match event {
-            RouterEvent::Unary(value) => {
-                self.unary = Some(value.clone());
+            RouterEvent::Unary { raw, .. } => {
+                self.unary = Some(raw.clone());
             }
             RouterEvent::RoutingMetadata(meta) => {
                 self.saw_stream_data = true;
-                if self.model.is_none() && !meta.selected_model.is_empty() {
-                    self.model = Some(meta.selected_model.clone());
-                }
                 self.routing_metadata = Some(meta.clone());
             }
             RouterEvent::Chunk(chunk) => {
@@ -101,7 +98,7 @@ impl Reassemble<RouterEvent> for RouterDocument {
             .as_ref()
             .map(|meta| meta.selected_model.clone())
             .filter(|m| !m.is_empty())
-            .or(self.model)
+            .or(self.chunk_model)
         {
             doc.insert("model".to_owned(), Value::String(model));
         }
@@ -109,8 +106,10 @@ impl Reassemble<RouterEvent> for RouterDocument {
         if let Some(reason) = self.finish_reason {
             doc.insert("finish_reason".to_owned(), Value::String(reason));
         }
-        if let Some(usage) = self.usage {
-            doc.insert("usage".to_owned(), usage);
+        if let Some(usage) = self.usage
+            && let Ok(val) = serde_json::to_value(usage)
+        {
+            doc.insert("usage".to_owned(), val);
         }
         if let Some(meta) = self.routing_metadata
             && let Ok(val) = serde_json::to_value(meta)
@@ -125,97 +124,52 @@ impl Reassemble<RouterEvent> for RouterDocument {
 impl Serves<Completion> for RouterDocument {}
 
 impl RouterDocument {
-    fn absorb_chunk(&mut self, chunk: &Value) {
-        if let Some(id) = chunk
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
+    fn absorb_chunk(&mut self, chunk: &RouterChunk) {
+        if let Some(meta) = chunk.routing_metadata.as_ref() {
+            self.routing_metadata = Some(meta.clone());
+        }
+        if let Some(id) = chunk.id.as_deref().filter(|s| !s.is_empty()) {
             self.id = Some(id.to_owned());
         }
-        if let Some(model) = chunk
-            .get("model")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            self.model = Some(model.to_owned());
+        if let Some(model) = chunk.model.as_deref().filter(|s| !s.is_empty()) {
+            self.chunk_model = Some(model.to_owned());
         }
-        if let Some(usage) = chunk.get("usage").filter(|u| !u.is_null()) {
+        if let Some(usage) = chunk.usage.as_ref().filter(|u| !u.is_empty()) {
             self.usage = Some(usage.clone());
         }
-        let Some(choices) = chunk.get("choices").and_then(Value::as_array) else {
+        let Some(choice) = chunk.primary_choice() else {
             return;
         };
-        let choice = choices
-            .iter()
-            .find(|c| c.get("index").and_then(Value::as_u64).unwrap_or(0) == 0)
-            .or_else(|| choices.first());
-        let Some(choice) = choice else {
-            return;
-        };
-        if let Some(reason) = choice
-            .get("finish_reason")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(reason) = choice.finish_reason.as_deref().filter(|s| !s.is_empty()) {
             self.finish_reason = Some(reason.to_owned());
         }
-        if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
+        if let Some(delta) = choice.delta.as_ref() {
             self.absorb_delta(delta);
         }
     }
 
-    fn absorb_delta(&mut self, delta: &Map<String, Value>) {
-        for key in ["reasoning_content", "reasoning"] {
-            if let Some(text) = delta.get(key).and_then(Value::as_str) {
-                self.reasoning.push_str(text);
-                break;
-            }
+    fn absorb_delta(&mut self, delta: &RouterMessagePayload) {
+        if let Some(reasoning) = delta.reasoning_text() {
+            self.reasoning.push_str(reasoning);
         }
-        match delta.get("content") {
-            Some(Value::String(text)) => self.content.push_str(text),
-            Some(Value::Array(parts)) => {
-                for part in parts {
-                    if let Some(text) = part.get("text").and_then(Value::as_str) {
-                        self.content.push_str(text);
-                    }
-                }
-            }
-            _ => {}
+        if let Some(content) = delta.content_text() {
+            self.content.push_str(&content);
         }
-        if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
-            for (pos, call) in tool_calls.iter().enumerate() {
-                let idx = call
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| usize::try_from(v).ok())
-                    .unwrap_or(pos);
-                let entry = self.calls.entry(idx).or_default();
-                if let Some(id) = call
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    entry.id = id.to_owned();
+        for (pos, call) in delta.tool_calls.iter().enumerate() {
+            let idx = call.index.unwrap_or(pos);
+            let entry = self.calls.entry(idx).or_default();
+            if let Some(id) = call.id.as_deref().filter(|s| !s.is_empty()) {
+                entry.id = id.to_owned();
+            }
+            if let Some(kind) = call.kind.as_deref().filter(|s| !s.is_empty()) {
+                entry.kind = kind.to_owned();
+            }
+            if let Some(func) = call.function.as_ref() {
+                if let Some(name) = func.name.as_deref().filter(|s| !s.is_empty()) {
+                    entry.name.push_str(name);
                 }
-                if let Some(kind) = call
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    entry.kind = kind.to_owned();
-                }
-                if let Some(func) = call.get("function").and_then(Value::as_object) {
-                    if let Some(name) = func
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        entry.name.push_str(name);
-                    }
-                    if let Some(args) = func.get("arguments").and_then(Value::as_str) {
-                        entry.arguments.push_str(args);
-                    }
+                if let Some(args) = func.arguments_string() {
+                    entry.arguments.push_str(&args);
                 }
             }
         }
