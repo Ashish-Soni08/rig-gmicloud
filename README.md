@@ -1,5 +1,9 @@
 # rig-gmicloud
 
+[![crates.io](https://img.shields.io/crates/v/rig-gmicloud.svg)](https://crates.io/crates/rig-gmicloud)
+[![docs.rs](https://docs.rs/rig-gmicloud/badge.svg)](https://docs.rs/rig-gmicloud)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Idiomatic, strictly typed Rust provider connecting [Rig](https://github.com/0xPlaygrounds/rig) (`rig-core 0.47.2` + `rig-agent`) to **GMI Cloud** across both inference surfaces:
 
 1. **GMI Cloud LLM Inference API** (`https://api.gmi-serving.com/v1`) — unary and SSE streaming chat completions, multi-turn tool calling, structured outputs (`response_format`), reasoning models (`reasoning_content`, `reasoning_effort`, `reasoning`), model discovery (`GET /models`), credential verification (`verify()`), and multi-organization routing (`X-Organization-ID`).
@@ -13,17 +17,22 @@ Add `rig-gmicloud` and `rig-core` to your `Cargo.toml` (requires Rust `>= 1.97.1
 [dependencies]
 futures = "0.3"
 rig-core = "0.47.2"
-rig-gmicloud = { git = "https://github.com/Ashish-Soni08/rig-gmicloud" }
+rig-gmicloud = "0.1.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
-
-Once `rig-gmicloud` is published to crates.io, you can switch to `rig-gmicloud = "0.1.0"`.
 
 To bring your own `HttpClientExt` transport (or compile for WASM without `reqwest`), disable default features:
 
 ```toml
 [dependencies]
-rig-gmicloud = { git = "https://github.com/Ashish-Soni08/rig-gmicloud", default-features = false }
+rig-gmicloud = { version = "0.1.0", default-features = false }
+```
+
+To install the latest unreleased commit from source instead of crates.io:
+
+```toml
+[dependencies]
+rig-gmicloud = { git = "https://github.com/Ashish-Soni08/rig-gmicloud" }
 ```
 
 Available feature flags:
