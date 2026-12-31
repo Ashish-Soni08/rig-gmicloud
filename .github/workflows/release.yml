@@ -1,0 +1,166 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run cargo publish --dry-run instead of publishing to crates.io"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Verify tag matches Cargo.toml version
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          set -euo pipefail
+          CRATE_VERSION="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "rig-gmicloud") | .version')"
+          EXPECTED_TAG="v${CRATE_VERSION}"
+          if [ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]; then
+            echo "::error::Pushed tag '${GITHUB_REF_NAME}' does not match Cargo.toml version ('${EXPECTED_TAG}')." >&2
+            exit 1
+          fi
+          echo "Verified tag ${GITHUB_REF_NAME} matches Cargo.toml version ${CRATE_VERSION}."
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (all targets & features)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Run test suite (all targets & features)
+        run: cargo test --all-targets --all-features
+
+      - name: Run doc tests (all features)
+        run: cargo test --doc --all-features
+
+      - name: Build documentation
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --all-features
+
+      - name: Verify crate packaging
+        run: cargo package --locked
+
+      - name: Upload verified Cargo.lock
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-cargo-lock
+          path: Cargo.lock
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-crates:
+    name: Publish to crates.io
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download verified Cargo.lock
+        uses: actions/download-artifact@v4
+        with:
+          name: release-cargo-lock
+          path: .
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Dry-run crates.io publish
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        run: cargo publish --dry-run --locked
+
+      - name: Determine crates.io authentication mode
+        id: auth-mode
+        if: github.event_name == 'push' || !inputs.dry_run
+        shell: bash
+        env:
+          BOOTSTRAP_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -n "${BOOTSTRAP_TOKEN//[[:space:]]/}" ]; then
+            echo "use_oidc=false" >> "$GITHUB_OUTPUT"
+            echo "Using CARGO_REGISTRY_TOKEN secret for crates.io authentication."
+          else
+            echo "use_oidc=true" >> "$GITHUB_OUTPUT"
+            echo "Using crates.io OIDC Trusted Publishing."
+          fi
+
+      - name: Authenticate with crates.io (OIDC Trusted Publishing)
+        id: crates-auth
+        if: (github.event_name == 'push' || !inputs.dry_run) && steps.auth-mode.outputs.use_oidc == 'true'
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish to crates.io
+        if: github.event_name == 'push' || !inputs.dry_run
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth-mode.outputs.use_oidc == 'true' && steps.crates-auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --locked
+
+  github-release:
+    name: Create GitHub Release
+    needs: publish-crates
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            gh release create "${GITHUB_REF_NAME}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "${GITHUB_REF_NAME}" \
+              --verify-tag \
+              --prerelease \
+              --generate-notes
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "${GITHUB_REF_NAME}" \
+              --verify-tag \
+              --generate-notes
+          fi

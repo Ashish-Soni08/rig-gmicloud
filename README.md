@@ -192,6 +192,20 @@ Or run the gated live integration test:
 GMI_LIVE_TESTS=1 GMI_API_KEY="your-gmi-api-key" cargo test --test live_verification -- --ignored --nocapture
 ```
 
+## Releasing
+
+Releases are automated via `.github/workflows/release.yml` using crates.io OIDC Trusted Publishing and GitHub Releases:
+
+1. Bump `version` in `Cargo.toml` and move unreleased entries under the new version heading in `CHANGELOG.md`.
+2. Merge the release preparation commit to `main` and wait for CI to pass.
+3. Push a matching `vX.Y.Z` Git tag:
+   ```bash
+   git tag -a vX.Y.Z -m "Release vX.Y.Z"
+   git push origin vX.Y.Z
+   ```
+
+To rehearse packaging and publishing without uploading, run the **Release** workflow manually (`workflow_dispatch`) with `dry_run: true`.
+
 ## License
 
 Licensed under the [MIT License](LICENSE).

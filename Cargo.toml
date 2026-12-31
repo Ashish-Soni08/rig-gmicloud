@@ -7,6 +7,7 @@ license = "MIT"
 description = "GMI Cloud LLM Inference and GMI Router (/autoroute) provider for Rig (rig-core)."
 readme = "README.md"
 repository = "https://github.com/Ashish-Soni08/rig-gmicloud"
+homepage = "https://github.com/Ashish-Soni08/rig-gmicloud"
 documentation = "https://docs.rs/rig-gmicloud"
 keywords = ["rig", "gmicloud", "llm", "ai", "agent"]
 categories = ["api-bindings", "asynchronous", "web-programming::http-client"]
