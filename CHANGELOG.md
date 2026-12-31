@@ -2,9 +2,11 @@
 
 All notable changes to `rig-gmicloud` will be documented in this file.
 
-## [Unreleased] - Thermos Remediation
+## [Unreleased]
 
 ### Fixed
+- `GmiConfig::apply_headers` now marks the `Authorization` header value sensitive (`HeaderValue::set_sensitive(true)`), preventing `HeaderMap` and `http::Request` `Debug` formatting from exposing Bearer API keys on `GmiRouter`, `GmiModels`, and `GmiVerify`.
+- Updated `README.md` installation snippets to use the Git dependency (`git = "https://github.com/Ashish-Soni08/rig-gmicloud"`) until `rig-gmicloud` is published to crates.io.
 - `GmiChat` now maps all portable Rig `GenerationOptions` (`top_p`, `stop` (max 4), `seed`, `parallel_tool_calls`, `reasoning` via `reasoning_effort` / `{"reasoning":{"enabled":false}}`) for GMI Cloud instead of failing with `Unsupported`; `service_tier`, `cache`, `verbosity`, and `Reasoning::Budget` are refused through `OnUnsupported`.
 - Corrected 8 curated model IDs against the live `docs.gmicloud.ai` catalog (`DEEPSEEK_V4_1_FLASH`, `KIMI_K3_1_PRO`, `KIMI_K3`, `GROK_4_7`, `GROK_4_6`, `CLAUDE_SONNET_4_6`, `CLAUDE_OPUS_4_7`, `CLAUDE_HAIKU_4_5`).
 - `GmiRouter` no longer silently drops `tools`, `tool_choice`, `max_tokens`, `temperature`, or `output_schema`: they are refused under `OnUnsupported::Error` and skipped with a warning under `Ignore`. `accepts.tools` is now `false`, `encodes` covers only sendable media, and unsendable media fails cleanly. `README.md` documents that tool-calling agents use `gmi.chat(...)`.

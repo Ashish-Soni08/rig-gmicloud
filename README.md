@@ -13,15 +13,17 @@ Add `rig-gmicloud` and `rig-core` to your `Cargo.toml` (requires Rust `>= 1.97.1
 [dependencies]
 futures = "0.3"
 rig-core = "0.47.2"
-rig-gmicloud = "0.1.0"
+rig-gmicloud = { git = "https://github.com/Ashish-Soni08/rig-gmicloud" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
+
+Once `rig-gmicloud` is published to crates.io, you can switch to `rig-gmicloud = "0.1.0"`.
 
 To bring your own `HttpClientExt` transport (or compile for WASM without `reqwest`), disable default features:
 
 ```toml
 [dependencies]
-rig-gmicloud = { version = "0.1.0", default-features = false }
+rig-gmicloud = { git = "https://github.com/Ashish-Soni08/rig-gmicloud", default-features = false }
 ```
 
 Available feature flags:

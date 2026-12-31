@@ -1,6 +1,8 @@
 use http::{HeaderValue, StatusCode};
+use rig_core::completion::CompletionRequest;
 use rig_core::error::ProviderError;
-use rig_gmicloud::{GmiConfig, models};
+use rig_core::wire::{Mode, Wire};
+use rig_gmicloud::{GmiChat, GmiConfig, GmiModels, GmiRouter, GmiVerify, RouterMode, models};
 use rig_http::test_utils::RecordingHttpClient;
 use serde_json::json;
 
@@ -114,6 +116,79 @@ async fn verify_succeeds_on_200_and_maps_401_403_to_invalid_authentication() {
         assert!(
             matches!(err, ProviderError::InvalidAuthentication(_)),
             "expected InvalidAuthentication for HTTP {status}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn all_wires_mark_authorization_header_sensitive_and_hide_key_from_debug() {
+    let sentinel = "gmi-wire-secret-sentinel-abcde";
+    let config = GmiConfig::new(sentinel)
+        .unwrap()
+        .with_organization_id("org-sec")
+        .unwrap();
+
+    let encoded_requests = [
+        (
+            "GmiChat (unary)",
+            GmiChat::new(config.clone(), models::DEEPSEEK_V4_FLASH)
+                .encode(CompletionRequest::new("hi"), Mode::Unary)
+                .unwrap()
+                .request,
+        ),
+        (
+            "GmiRouter (unary)",
+            GmiRouter::new(config.clone(), RouterMode::Balanced)
+                .encode(CompletionRequest::new("hi"), Mode::Unary)
+                .unwrap()
+                .request,
+        ),
+        (
+            "GmiRouter (streaming)",
+            GmiRouter::new(config.clone(), RouterMode::Cost)
+                .encode(CompletionRequest::new("hi"), Mode::Streaming)
+                .unwrap()
+                .request,
+        ),
+        (
+            "GmiModels",
+            GmiModels::new(config.clone())
+                .encode(None, Mode::Unary)
+                .unwrap()
+                .request,
+        ),
+        (
+            "GmiVerify",
+            GmiVerify::new(config)
+                .encode((), Mode::Unary)
+                .unwrap()
+                .request,
+        ),
+    ];
+
+    for (label, request) in encoded_requests {
+        let auth = request
+            .headers()
+            .get(http::header::AUTHORIZATION)
+            .unwrap_or_else(|| panic!("{label}: missing Authorization header"));
+        assert_eq!(
+            auth,
+            &HeaderValue::from_str(&format!("Bearer {sentinel}")).unwrap(),
+            "{label}: unexpected Authorization value"
+        );
+        assert!(
+            auth.is_sensitive(),
+            "{label}: Authorization header must be marked sensitive"
+        );
+        let headers_debug = format!("{:?}", request.headers());
+        let request_debug = format!("{request:?}");
+        assert!(
+            !headers_debug.contains(sentinel),
+            "{label}: HeaderMap Debug leaked API key: {headers_debug}"
+        );
+        assert!(
+            !request_debug.contains(sentinel),
+            "{label}: http::Request Debug leaked API key: {request_debug}"
         );
     }
 }

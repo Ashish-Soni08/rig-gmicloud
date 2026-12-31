@@ -334,7 +334,10 @@ impl GmiConfig {
         mut builder: http::request::Builder,
     ) -> Result<http::request::Builder, EncodeError> {
         let key = self.ensure_api_key()?;
-        builder = builder.header(http::header::AUTHORIZATION, format!("Bearer {key}"));
+        let mut auth = HeaderValue::from_str(&format!("Bearer {key}"))
+            .map_err(|err| EncodeError::request(format!("invalid Authorization header: {err}")))?;
+        auth.set_sensitive(true);
+        builder = builder.header(http::header::AUTHORIZATION, auth);
         if let Some(org_id) = &self.organization_id {
             builder = builder.header(ORGANIZATION_ID_HEADER_NAME, org_id.as_str());
         }
@@ -745,5 +748,47 @@ mod tests {
         let err = GmiConfig::new(unicode_secret).unwrap_err();
         assert!(matches!(err, GmiConfigError::InvalidApiKey(_)));
         assert!(!err.to_string().contains(unicode_secret));
+    }
+
+    #[test]
+    fn apply_headers_marks_authorization_sensitive_and_redacts_debug() {
+        let sentinel = "gmi-header-secret-sentinel-98765";
+        let cfg = GmiConfig::new(sentinel)
+            .unwrap()
+            .with_organization_id("org-sensitive")
+            .unwrap();
+        let req = cfg
+            .apply_headers(http::Request::get("https://api.gmi-serving.com/v1/models"))
+            .unwrap()
+            .body(())
+            .unwrap();
+
+        let auth = req
+            .headers()
+            .get(http::header::AUTHORIZATION)
+            .expect("Authorization header must be present");
+        assert_eq!(
+            auth,
+            &HeaderValue::from_str(&format!("Bearer {sentinel}")).unwrap()
+        );
+        assert!(
+            auth.is_sensitive(),
+            "Authorization header must be marked sensitive"
+        );
+        assert_eq!(
+            req.headers().get(ORGANIZATION_ID_HEADER_NAME),
+            Some(&HeaderValue::from_static("org-sensitive"))
+        );
+
+        let headers_debug = format!("{:?}", req.headers());
+        let request_debug = format!("{req:?}");
+        assert!(
+            !headers_debug.contains(sentinel),
+            "HeaderMap Debug leaked API key: {headers_debug}"
+        );
+        assert!(
+            !request_debug.contains(sentinel),
+            "http::Request Debug leaked API key: {request_debug}"
+        );
     }
 }
